@@ -132,7 +132,9 @@ impl ImageModelManager {
                     "https://huggingface.co/concedo/sdxs-512-tinySDdistilled-GGUF/resolve/main/sdxs-512-tinySDdistilled_Q8_0.gguf"
                         .to_string(),
                 ),
-                sha256: None,
+                sha256: Some(
+                    "409ab23582ee074c6b9d5395784fc0741b0599fb9d138686c69087c71678eb6a".to_string(),
+                ),
                 size_mb: 651,
                 is_downloaded: false,
                 is_downloading: false,
