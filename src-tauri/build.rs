@@ -144,10 +144,16 @@ fn build_apple_intelligence_bridge() {
         .to_string()
     });
 
-    // Check if the SDK supports FoundationModels (required for Apple Intelligence)
+    // Check if the SDK supports FoundationModels (required for Apple Intelligence).
+    // The framework directory can exist in the Command Line Tools SDK even when the
+    // Swift macro plugin (FoundationModelsMacros) is unavailable, which breaks the
+    // build on machines without a full Xcode install. `HANDY_FORCE_AI_STUB` lets
+    // those setups force the stub so the rest of the app still builds.
+    println!("cargo:rerun-if-env-changed=HANDY_FORCE_AI_STUB");
     let framework_path =
         Path::new(&sdk_path).join("System/Library/Frameworks/FoundationModels.framework");
-    let has_foundation_models = framework_path.exists();
+    let force_stub = env::var("HANDY_FORCE_AI_STUB").is_ok();
+    let has_foundation_models = framework_path.exists() && !force_stub;
 
     let source_file = if has_foundation_models {
         println!("cargo:warning=Building with Apple Intelligence support.");
