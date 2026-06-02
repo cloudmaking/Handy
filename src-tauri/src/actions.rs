@@ -2,14 +2,18 @@
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
 use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error};
+use crate::image_output;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
+use crate::managers::image_generation::{ImageGenParams, ImageGenerationManager};
+use crate::managers::image_model::ImageModelManager;
 use crate::managers::transcription::TranscriptionManager;
 use crate::settings::{get_settings, AppSettings, APPLE_INTELLIGENCE_PROVIDER_ID};
 use crate::shortcut;
 use crate::tray::{change_tray_icon, TrayIconState};
 use crate::utils::{
-    self, show_processing_overlay, show_recording_overlay, show_transcribing_overlay,
+    self, show_generating_overlay, show_processing_overlay, show_recording_overlay,
+    show_transcribing_overlay,
 };
 use crate::TranscriptionCoordinator;
 use ferrous_opencc::{config::BuiltinConfig, OpenCC};
@@ -660,6 +664,271 @@ impl ShortcutAction for TranscribeAction {
     }
 }
 
+#[derive(Clone, serde::Serialize)]
+struct ImageGenerationEvent {
+    status: String,
+    detail: Option<String>,
+    path: Option<String>,
+}
+
+fn emit_image_event(app: &AppHandle, status: &str, detail: Option<String>, path: Option<String>) {
+    let _ = app.emit(
+        "image-generation-status",
+        ImageGenerationEvent {
+            status: status.to_string(),
+            detail,
+            path,
+        },
+    );
+}
+
+// Generate Image Action
+//
+// Mirrors `TranscribeAction`: holding the shortcut records speech, which is
+// transcribed into a prompt and then rendered into an image locally. The image
+// is saved to a folder and/or pasted into the focused app per user settings.
+struct GenerateImageAction;
+
+impl ShortcutAction for GenerateImageAction {
+    fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+        debug!("GenerateImageAction::start for binding: {}", binding_id);
+
+        // Preload the speech-to-text model and VAD while the user is talking.
+        let tm = app.state::<Arc<TranscriptionManager>>();
+        let rm = app.state::<Arc<AudioRecordingManager>>();
+        tm.initiate_model_load();
+        let rm_preload = Arc::clone(&rm);
+        std::thread::spawn(move || {
+            if let Err(e) = rm_preload.preload_vad() {
+                debug!("VAD pre-load failed: {}", e);
+            }
+        });
+
+        change_tray_icon(app, TrayIconState::Recording);
+        show_recording_overlay(app);
+
+        let mut recording_error: Option<String> = None;
+        match rm.try_start_recording(binding_id) {
+            Ok(()) => {
+                let app_clone = app.clone();
+                let rm_clone = Arc::clone(&rm);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    play_feedback_sound_blocking(&app_clone, SoundType::Start);
+                    rm_clone.apply_mute();
+                });
+            }
+            Err(e) => {
+                debug!("Failed to start recording for image generation: {}", e);
+                recording_error = Some(e);
+            }
+        }
+
+        if recording_error.is_none() {
+            shortcut::register_cancel_shortcut(app);
+        } else {
+            utils::hide_recording_overlay(app);
+            change_tray_icon(app, TrayIconState::Idle);
+            if let Some(err) = recording_error {
+                let error_type = if is_microphone_access_denied(&err) {
+                    "microphone_permission_denied"
+                } else if is_no_input_device_error(&err) {
+                    "no_input_device"
+                } else {
+                    "unknown"
+                };
+                let _ = app.emit(
+                    "recording-error",
+                    RecordingErrorEvent {
+                        error_type: error_type.to_string(),
+                        detail: Some(err),
+                    },
+                );
+            }
+        }
+    }
+
+    fn stop(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+        shortcut::unregister_cancel_shortcut(app);
+        debug!("GenerateImageAction::stop for binding: {}", binding_id);
+
+        let ah = app.clone();
+        let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
+        let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
+
+        change_tray_icon(app, TrayIconState::Transcribing);
+        show_transcribing_overlay(app);
+        rm.remove_mute();
+        play_feedback_sound(app, SoundType::Stop);
+
+        let binding_id = binding_id.to_string();
+
+        tauri::async_runtime::spawn(async move {
+            let _guard = FinishGuard(ah.clone());
+
+            let reset = |ah: &AppHandle| {
+                utils::hide_recording_overlay(ah);
+                change_tray_icon(ah, TrayIconState::Idle);
+            };
+
+            let Some(samples) = rm.stop_recording(&binding_id) else {
+                debug!("No samples retrieved from recording stop");
+                emit_image_event(&ah, "no_speech", None, None);
+                reset(&ah);
+                return;
+            };
+            if samples.is_empty() {
+                debug!("Recording produced no audio samples; skipping image generation");
+                emit_image_event(&ah, "no_speech", None, None);
+                reset(&ah);
+                return;
+            }
+
+            // 1. Speech → prompt.
+            let prompt = match tm.transcribe(samples) {
+                Ok(text) => text.trim().to_string(),
+                Err(e) => {
+                    error!("Transcription for image prompt failed: {}", e);
+                    emit_image_event(
+                        &ah,
+                        "error",
+                        Some(format!("Transcription failed: {e}")),
+                        None,
+                    );
+                    reset(&ah);
+                    return;
+                }
+            };
+            if prompt.is_empty() {
+                debug!("Empty prompt after transcription; nothing to generate");
+                emit_image_event(&ah, "no_speech", None, None);
+                reset(&ah);
+                return;
+            }
+
+            // 2. Resolve the selected image model.
+            let settings = get_settings(&ah);
+            let imm = Arc::clone(&ah.state::<Arc<ImageModelManager>>());
+            let model_id = settings.selected_image_model.clone();
+            if model_id.is_empty() {
+                emit_image_event(
+                    &ah,
+                    "error",
+                    Some("No image model selected. Choose one in Settings.".to_string()),
+                    None,
+                );
+                reset(&ah);
+                return;
+            }
+            let model_info = match imm.get_model_info(&model_id) {
+                Some(info) if info.is_downloaded => info,
+                _ => {
+                    emit_image_event(
+                        &ah,
+                        "error",
+                        Some("Selected image model is not downloaded.".to_string()),
+                        None,
+                    );
+                    reset(&ah);
+                    return;
+                }
+            };
+            let model_path = match imm.get_model_path(&model_id) {
+                Ok(p) => p,
+                Err(e) => {
+                    emit_image_event(&ah, "error", Some(e.to_string()), None);
+                    reset(&ah);
+                    return;
+                }
+            };
+
+            // 3. Generate (blocking inference) off the async runtime.
+            show_generating_overlay(&ah);
+            emit_image_event(&ah, "generating", Some(prompt.clone()), None);
+
+            let igm = Arc::clone(&ah.state::<Arc<ImageGenerationManager>>());
+            let params = ImageGenParams {
+                prompt: prompt.clone(),
+                steps: model_info.default_steps,
+                cfg: model_info.default_cfg,
+                width: model_info.default_width,
+                height: model_info.default_height,
+                seed: -1,
+            };
+            let temp_png = std::env::temp_dir().join(image_output::timestamped_filename(
+                chrono::Utc::now().timestamp_micros(),
+            ));
+            let temp_png_for_blocking = temp_png.clone();
+            let gen_result = tauri::async_runtime::spawn_blocking(move || {
+                igm.generate_to_file(&model_path, &params, &temp_png_for_blocking)
+            })
+            .await;
+
+            match gen_result {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    error!("Image generation failed: {}", e);
+                    emit_image_event(&ah, "error", Some(e.to_string()), None);
+                    reset(&ah);
+                    return;
+                }
+                Err(e) => {
+                    error!("Image generation task panicked: {}", e);
+                    emit_image_event(
+                        &ah,
+                        "error",
+                        Some("Generation task crashed".to_string()),
+                        None,
+                    );
+                    reset(&ah);
+                    return;
+                }
+            }
+
+            // 4. Deliver: save to folder, then clipboard/auto-paste.
+            let timestamp = chrono::Utc::now().timestamp();
+            let mut final_path = temp_png.clone();
+            if settings.image_save_to_folder {
+                let dir = image_output::resolve_output_dir(&ah, &settings);
+                match image_output::save_to_folder(&temp_png, &dir, timestamp) {
+                    Ok(saved) => final_path = saved,
+                    Err(e) => error!("Failed to save generated image: {}", e),
+                }
+            }
+
+            let path_str = final_path.to_string_lossy().to_string();
+            let deliver_path = final_path.clone();
+            let settings_for_main = settings.clone();
+            let ah_main = ah.clone();
+            ah.run_on_main_thread(move || {
+                if settings_for_main.image_auto_paste {
+                    if let Err(e) = image_output::paste_image(&ah_main, &deliver_path) {
+                        error!("Failed to paste image: {}", e);
+                        let _ = ah_main.emit("paste-error", ());
+                    }
+                } else if settings_for_main.image_copy_to_clipboard {
+                    if let Err(e) = image_output::copy_image_to_clipboard(&ah_main, &deliver_path) {
+                        error!("Failed to copy image to clipboard: {}", e);
+                    }
+                }
+                utils::hide_recording_overlay(&ah_main);
+                change_tray_icon(&ah_main, TrayIconState::Idle);
+            })
+            .unwrap_or_else(|e| {
+                error!("Failed to run image delivery on main thread: {:?}", e);
+                reset(&ah);
+            });
+
+            // Clean up the temp file if we saved a copy elsewhere.
+            if final_path != temp_png {
+                let _ = std::fs::remove_file(&temp_png);
+            }
+
+            emit_image_event(&ah, "complete", None, Some(path_str));
+        });
+    }
+}
+
 // Cancel Action
 struct CancelAction;
 
@@ -712,6 +981,10 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
     map.insert(
         "cancel".to_string(),
         Arc::new(CancelAction) as Arc<dyn ShortcutAction>,
+    );
+    map.insert(
+        "generate_image".to_string(),
+        Arc::new(GenerateImageAction) as Arc<dyn ShortcutAction>,
     );
     map.insert(
         "test".to_string(),

@@ -7,6 +7,7 @@ pub mod cli;
 mod clipboard;
 mod commands;
 mod helpers;
+mod image_output;
 mod input;
 mod llm_client;
 mod managers;
@@ -21,6 +22,8 @@ mod tray_i18n;
 mod utils;
 
 pub use cli::CliArgs;
+// Re-exported so headless tests/examples can exercise generation without Tauri.
+pub use managers::image_generation::{ImageGenParams, ImageGenerationManager};
 #[cfg(debug_assertions)]
 use specta_typescript::{BigIntExportBehavior, Typescript};
 use tauri_specta::{collect_commands, collect_events, Builder};
@@ -28,6 +31,7 @@ use tauri_specta::{collect_commands, collect_events, Builder};
 use env_filter::Builder as EnvFilterBuilder;
 use managers::audio::AudioRecordingManager;
 use managers::history::HistoryManager;
+use managers::image_model::ImageModelManager;
 use managers::model::ModelManager;
 use managers::transcription::TranscriptionManager;
 #[cfg(unix)]
@@ -155,6 +159,10 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     );
     let history_manager =
         Arc::new(HistoryManager::new(app_handle).expect("Failed to initialize history manager"));
+    let image_model_manager = Arc::new(
+        ImageModelManager::new(app_handle).expect("Failed to initialize image model manager"),
+    );
+    let image_generation_manager = Arc::new(ImageGenerationManager::new());
 
     // Apply accelerator preferences before any model loads
     managers::transcription::apply_accelerator_settings(app_handle);
@@ -164,6 +172,8 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(model_manager.clone());
     app_handle.manage(transcription_manager.clone());
     app_handle.manage(history_manager.clone());
+    app_handle.manage(image_model_manager.clone());
+    app_handle.manage(image_generation_manager.clone());
 
     // Note: Shortcuts are NOT initialized here.
     // The frontend is responsible for calling the `initialize_shortcuts` command
@@ -400,6 +410,18 @@ pub fn run(cli_args: CliArgs) {
             commands::models::is_model_loading,
             commands::models::has_any_models_available,
             commands::models::has_any_models_or_downloads,
+            commands::image::get_available_image_models,
+            commands::image::download_image_model,
+            commands::image::cancel_image_download,
+            commands::image::delete_image_model,
+            commands::image::set_active_image_model,
+            commands::image::get_current_image_model,
+            commands::image::set_image_output_dir,
+            commands::image::get_image_models_dir,
+            commands::image::open_image_models_dir,
+            commands::image::set_image_auto_paste,
+            commands::image::set_image_save_to_folder,
+            commands::image::set_image_copy_to_clipboard,
             commands::audio::update_microphone_mode,
             commands::audio::get_microphone_mode,
             commands::audio::get_windows_microphone_permission_status,

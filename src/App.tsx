@@ -137,6 +137,52 @@ function App() {
     };
   }, [t]);
 
+  // Listen for image-generation status updates and surface friendly toasts.
+  // A shared toast id lets the "generating" toast update in place to the final
+  // success/error state instead of stacking.
+  useEffect(() => {
+    type ImageGenStatus = {
+      status: "generating" | "complete" | "error" | "no_speech";
+      detail: string | null;
+      path: string | null;
+    };
+    const TOAST_ID = "image-generation";
+    const unlisten = listen<ImageGenStatus>(
+      "image-generation-status",
+      (event) => {
+        const { status, detail, path } = event.payload;
+        switch (status) {
+          case "generating":
+            toast.loading(t("settings.imageGen.toast.generating"), {
+              id: TOAST_ID,
+              description: detail ?? undefined,
+            });
+            break;
+          case "complete":
+            toast.success(t("settings.imageGen.toast.complete"), {
+              id: TOAST_ID,
+              description: path ?? undefined,
+            });
+            break;
+          case "no_speech":
+            toast.error(t("settings.imageGen.toast.noSpeech"), {
+              id: TOAST_ID,
+            });
+            break;
+          case "error":
+            toast.error(t("settings.imageGen.toast.failed"), {
+              id: TOAST_ID,
+              description: detail ?? undefined,
+            });
+            break;
+        }
+      },
+    );
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, [t]);
+
   // Listen for model loading failures and show a toast
   useEffect(() => {
     const unlisten = listen<ModelStateEvent>("model-state-changed", (event) => {

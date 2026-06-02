@@ -430,6 +430,19 @@ pub struct AppSettings {
     pub whisper_gpu_device: i32,
     #[serde(default)]
     pub extra_recording_buffer_ms: u64,
+    // ── Local image generation ────────────────────────────────────────────
+    #[serde(default)]
+    pub selected_image_model: String,
+    /// Folder where generated images are saved. `None` falls back to the OS
+    /// pictures directory under a `Handy` subfolder.
+    #[serde(default)]
+    pub image_output_dir: Option<String>,
+    #[serde(default = "default_image_auto_paste")]
+    pub image_auto_paste: bool,
+    #[serde(default = "default_image_save_to_folder")]
+    pub image_save_to_folder: bool,
+    #[serde(default)]
+    pub image_copy_to_clipboard: bool,
 }
 
 fn default_model() -> String {
@@ -646,6 +659,14 @@ fn default_post_process_prompts() -> Vec<LLMPrompt> {
     }]
 }
 
+fn default_image_auto_paste() -> bool {
+    true
+}
+
+fn default_image_save_to_folder() -> bool {
+    true
+}
+
 fn default_whisper_gpu_device() -> i32 {
     -1 // auto
 }
@@ -764,6 +785,26 @@ pub fn get_default_settings() -> AppSettings {
         },
     );
 
+    #[cfg(target_os = "windows")]
+    let default_image_shortcut = "ctrl+shift+i";
+    #[cfg(target_os = "macos")]
+    let default_image_shortcut = "option+shift+i";
+    #[cfg(target_os = "linux")]
+    let default_image_shortcut = "ctrl+shift+i";
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let default_image_shortcut = "alt+shift+i";
+
+    bindings.insert(
+        "generate_image".to_string(),
+        ShortcutBinding {
+            id: "generate_image".to_string(),
+            name: "Generate Image".to_string(),
+            description: "Describe an image by voice and generate it locally.".to_string(),
+            default_binding: default_image_shortcut.to_string(),
+            current_binding: default_image_shortcut.to_string(),
+        },
+    );
+
     AppSettings {
         bindings,
         push_to_talk: true,
@@ -814,6 +855,11 @@ pub fn get_default_settings() -> AppSettings {
         ort_accelerator: OrtAcceleratorSetting::default(),
         whisper_gpu_device: default_whisper_gpu_device(),
         extra_recording_buffer_ms: 0,
+        selected_image_model: String::new(),
+        image_output_dir: None,
+        image_auto_paste: default_image_auto_paste(),
+        image_save_to_folder: default_image_save_to_folder(),
+        image_copy_to_clipboard: false,
     }
 }
 
